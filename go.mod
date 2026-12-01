@@ -12,7 +12,7 @@ require (
 	github.com/opensearch-project/opensearch-go/v4 v4.8.1
 	github.com/redis/go-redis/v9 v9.23.0
 	github.com/stretchr/testify v1.12.1
-	github.com/threatwinds/go-sdk v1.2.1
+	github.com/threatwinds/go-sdk v1.2.2
 	github.com/tidwall/gjson v1.20.5
 	github.com/tidwall/sjson v1.2.11
 	google.golang.org/grpc v1.85.0
