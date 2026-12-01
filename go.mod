@@ -10,7 +10,7 @@ require (
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/nats-io/nats.go v1.56.0
 	github.com/opensearch-project/opensearch-go/v4 v4.8.1
-	github.com/redis/go-redis/v9 v9.23.0
+	github.com/redis/go-redis/v9 v9.24.1
 	github.com/stretchr/testify v1.12.1
 	github.com/threatwinds/go-sdk v1.2.1
 	github.com/tidwall/gjson v1.20.5
