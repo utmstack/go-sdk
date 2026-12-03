@@ -310,7 +310,14 @@ func (c *Store) TopValues(ctx context.Context, s store.Scope, field string, filt
 	}
 	prim, sec, err := fanOut(c, p, "TopValues", true, func(st store.Store, sc store.Scope, secondary bool) ([]store.Bucket, error) {
 		if secondary {
-			return st.TopValues(ctx, sc, c.secondaryName(field), c.secondaryFilters(filters), ask)
+			b, err := st.TopValues(ctx, sc, c.secondaryName(field), c.secondaryFilters(filters), ask)
+			if c.cfg.SecondaryValueBack != nil {
+				sn := c.secondaryName(field)
+				for i := range b {
+					b[i].Key = c.cfg.SecondaryValueBack(sn, b[i].Key)
+				}
+			}
+			return b, err
 		}
 		return st.TopValues(ctx, sc, field, filters, ask)
 	})
@@ -350,7 +357,14 @@ func (c *Store) TimelineByField(ctx context.Context, s store.Scope, field string
 	}
 	prim, sec, err := fanOut(c, p, "TimelineByField", true, func(st store.Store, sc store.Scope, secondary bool) ([]store.Series, error) {
 		if secondary {
-			return st.TimelineByField(ctx, sc, c.secondaryName(field), c.secondaryFilters(filters), interval, ask)
+			ss, err := st.TimelineByField(ctx, sc, c.secondaryName(field), c.secondaryFilters(filters), interval, ask)
+			if c.cfg.SecondaryValueBack != nil {
+				sn := c.secondaryName(field)
+				for i := range ss {
+					ss[i].Key = c.cfg.SecondaryValueBack(sn, ss[i].Key)
+				}
+			}
+			return ss, err
 		}
 		return st.TimelineByField(ctx, sc, field, filters, interval, ask)
 	})
@@ -392,6 +406,9 @@ func (c *Store) fromSecondaryGroups(gs []store.Group, fields []string) []store.G
 		g := &gs[i]
 		if len(fields) > 0 && g.Field != "" {
 			g.Field = fields[0]
+		}
+		if c.cfg.SecondaryValueBack != nil && g.Field != "" {
+			g.Key = c.cfg.SecondaryValueBack(c.secondaryName(g.Field), g.Key)
 		}
 		g.Hits = c.secondaryDocs(g.Hits)
 		if len(g.Children) > 0 && len(fields) > 1 {

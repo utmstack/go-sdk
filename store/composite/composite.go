@@ -80,6 +80,12 @@ type Config struct {
 	// so the hook keys on the secondary's name. Optional.
 	SecondaryValue func(store.Filter) store.Filter
 
+	// SecondaryValueBack remaps an aggregate key that came back from the
+	// secondary into the primary's form, so a merged ranking does not count
+	// "Open" and "2" as two values. It keys on the secondary's field name and
+	// returns the value unchanged on a miss. Optional.
+	SecondaryValueBack func(field, value string) string
+
 	// SecondaryWriteDoc rewrites a record into the secondary's shape just before it
 	// is written to the secondary, so a composite caller keeps sending the primary's
 	// form in both directions, like SecondaryDocument does for reads. Optional.
