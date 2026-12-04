@@ -66,6 +66,31 @@ func SecondaryValueRewrite(m map[string]map[string]string) func(store.Filter) st
 	}
 }
 
+// SecondaryValueBack is the inverse lookup of SecondaryValueRewrite, for keys
+// that come back from the secondary in its form: aggregate answers on a mapped
+// field (GroupBy, TopValues, TimelineByField) would otherwise count "Open" and
+// "2" as two values. A field not in m, or a value with no entry, passes through
+// unchanged. It keys on the secondary's field name, like the forward rewrite.
+func SecondaryValueBack(m map[string]map[string]string) func(field, value string) string {
+	if len(m) == 0 {
+		return nil
+	}
+	inv := make(map[string]map[string]string, len(m))
+	for field, mm := range m {
+		i := make(map[string]string, len(mm))
+		for primary, secondary := range mm {
+			i[secondary] = primary
+		}
+		inv[field] = i
+	}
+	return func(field, v string) string {
+		if nv, hit := inv[field][v]; hit {
+			return nv
+		}
+		return v
+	}
+}
+
 // PrefixMap returns the two field-name translations a Config takes, for stores
 // that differ only in what they call the object holding the parsed fields: the
 // current store says "log.user" where the secondary says "event.user". Names that
