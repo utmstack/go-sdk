@@ -176,13 +176,14 @@ func (c *Store) secondaryFilters(filters []store.Filter) []store.Filter {
 	}
 	out := make([]store.Filter, len(filters))
 	for i, f := range filters {
-		if f.Field != "" && c.cfg.SecondaryField != nil {
-			f.Field = c.cfg.SecondaryField(f.Field)
+		f_out:=f
+		if f_out.Field != "" && c.cfg.SecondaryField != nil {
+			f_out.Field = c.cfg.SecondaryField(f_out.Field)
 		}
 		if c.cfg.SecondaryValue != nil {
-			f = c.cfg.SecondaryValue(f)
+			f_out = c.cfg.SecondaryValue(f_out)
 		}
-		out[i] = f
+		out[i] = f_out
 	}
 	return out
 }
@@ -191,7 +192,8 @@ func (c *Store) secondaryName(field string) string {
 	if c.cfg.SecondaryField == nil || field == "" {
 		return field
 	}
-	return c.cfg.SecondaryField(field)
+	f_out := field
+	return c.cfg.SecondaryField(f_out)
 }
 
 func (c *Store) secondaryNames(fields []string) []string {
@@ -200,7 +202,8 @@ func (c *Store) secondaryNames(fields []string) []string {
 	}
 	out := make([]string, len(fields))
 	for i, f := range fields {
-		out[i] = c.cfg.SecondaryField(f)
+		f_cpy := f
+		out[i] = c.cfg.SecondaryField(f_cpy)
 	}
 	return out
 }
