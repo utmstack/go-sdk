@@ -102,6 +102,10 @@ type Store struct {
 
 var _ store.Store = (*Store)(nil)
 
+func (c *Store) Primary() store.Store {
+	return c.cfg.Primary
+}
+
 func New(cfg Config) (*Store, error) {
 	switch {
 	case cfg.Primary == nil:
@@ -176,7 +180,7 @@ func (c *Store) secondaryFilters(filters []store.Filter) []store.Filter {
 	}
 	out := make([]store.Filter, len(filters))
 	for i, f := range filters {
-		f_out:=f
+		f_out := f
 		if f_out.Field != "" && c.cfg.SecondaryField != nil {
 			f_out.Field = c.cfg.SecondaryField(f_out.Field)
 		}
