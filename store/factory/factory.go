@@ -270,6 +270,7 @@ func New(cfg Config, opts Options) (*Built, error) {
 	}
 	if vm := cfg.Secondary.FieldValueMaps; len(vm) > 0 {
 		cc.SecondaryValue = composite.SecondaryValueRewrite(vm)
+		cc.SecondaryValueBack = composite.SecondaryValueBack(vm)
 		rw.Values = invertedValueMaps(vm) // records carry the secondary's form, so the swap runs backward
 		ww.Values = vm                    // written records carry the primary's form, so the swap runs forward
 	}

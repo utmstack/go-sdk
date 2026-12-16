@@ -80,6 +80,12 @@ type Config struct {
 	// so the hook keys on the secondary's name. Optional.
 	SecondaryValue func(store.Filter) store.Filter
 
+	// SecondaryValueBack remaps an aggregate key that came back from the
+	// secondary into the primary's form, so a merged ranking does not count
+	// "Open" and "2" as two values. It keys on the secondary's field name and
+	// returns the value unchanged on a miss. Optional.
+	SecondaryValueBack func(field, value string) string
+
 	// SecondaryWriteDoc rewrites a record into the secondary's shape just before it
 	// is written to the secondary, so a composite caller keeps sending the primary's
 	// form in both directions, like SecondaryDocument does for reads. Optional.
@@ -95,6 +101,10 @@ type Store struct {
 }
 
 var _ store.Store = (*Store)(nil)
+
+func (c *Store) Primary() store.Store {
+	return c.cfg.Primary
+}
 
 func New(cfg Config) (*Store, error) {
 	switch {
@@ -170,13 +180,14 @@ func (c *Store) secondaryFilters(filters []store.Filter) []store.Filter {
 	}
 	out := make([]store.Filter, len(filters))
 	for i, f := range filters {
-		if f.Field != "" && c.cfg.SecondaryField != nil {
-			f.Field = c.cfg.SecondaryField(f.Field)
+		f_out := f
+		if f_out.Field != "" && c.cfg.SecondaryField != nil {
+			f_out.Field = c.cfg.SecondaryField(f_out.Field)
 		}
 		if c.cfg.SecondaryValue != nil {
-			f = c.cfg.SecondaryValue(f)
+			f_out = c.cfg.SecondaryValue(f_out)
 		}
-		out[i] = f
+		out[i] = f_out
 	}
 	return out
 }
@@ -185,7 +196,8 @@ func (c *Store) secondaryName(field string) string {
 	if c.cfg.SecondaryField == nil || field == "" {
 		return field
 	}
-	return c.cfg.SecondaryField(field)
+	f_out := field
+	return c.cfg.SecondaryField(f_out)
 }
 
 func (c *Store) secondaryNames(fields []string) []string {
@@ -194,7 +206,8 @@ func (c *Store) secondaryNames(fields []string) []string {
 	}
 	out := make([]string, len(fields))
 	for i, f := range fields {
-		out[i] = c.cfg.SecondaryField(f)
+		f_cpy := f
+		out[i] = c.cfg.SecondaryField(f_cpy)
 	}
 	return out
 }
