@@ -182,6 +182,21 @@ func (b *bulkWriter) insertResilient(ctx context.Context, rows []string) error {
 		if err = b.insertOnce(ctx, rows); err == nil {
 			return nil
 		}
+		if isTransient(err) {
+			// The server is the problem, not the rows: hold the batch and keep trying, with a
+			// growing pause, instead of bisecting it into rejections. The caller's queue fills
+			// behind this, which is how the stall reaches the ingestion queue.
+			delay := b.retryDelay << min(attempt, 5)
+			if delay > maxStallDelay {
+				delay = maxStallDelay
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+			continue
+		}
 		if attempt >= b.maxRetries {
 			break
 		}

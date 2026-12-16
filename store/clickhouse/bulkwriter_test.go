@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
 	"github.com/utmstack/go-sdk/v2/store"
@@ -252,5 +254,49 @@ func TestBulkWriterRequeuesOnContextCancellation(t *testing.T) {
 	}
 	if len(w.rows) != 1 {
 		t.Fatalf("buffer = %v after a cancelled flush, want the row still queued", w.rows)
+	}
+}
+
+// A server that is out of memory or unreachable for longer than the retry budget is not a reason to
+// reject rows: the batch is held and sent when the server answers again.
+func TestBulkWriterHoldsABatchWhileTheServerIsOutOfMemory(t *testing.T) {
+	const outOfMemory = 8
+	conn := &fakeConn{script: func(call int, _ string) error {
+		if call < outOfMemory {
+			return &clickhouse.Exception{Code: 241, Message: "memory limit exceeded"}
+		}
+		return nil
+	}}
+
+	rejectedAny := false
+	w := newWriter(conn, 2, time.Nanosecond, func([]byte, error) { rejectedAny = true })
+
+	writeRow(t, w, "a")
+	writeRow(t, w, "b")
+
+	if err := w.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if rejectedAny {
+		t.Error("rows were rejected while the server was out of memory; they should have been held")
+	}
+	if conn.callCount() != outOfMemory+1 {
+		t.Errorf("AsyncInsert called %d time(s), want %d", conn.callCount(), outOfMemory+1)
+	}
+}
+
+func TestBulkWriterStopsHoldingABatchWhenTheContextEnds(t *testing.T) {
+	conn := &fakeConn{script: func(int, string) error { return syscall.ECONNREFUSED }}
+	w := newWriter(conn, 2, time.Millisecond, func([]byte, error) { t.Error("nothing should be rejected") })
+	writeRow(t, w, "a")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	if err := w.Flush(ctx); err == nil {
+		t.Fatal("Flush returned nil while the server was unreachable")
+	}
+	if len(w.rows) != 1 {
+		t.Errorf("buffer holds %d row(s), want the 1 that was never confirmed", len(w.rows))
 	}
 }

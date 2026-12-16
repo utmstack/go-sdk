@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"os"
@@ -46,7 +47,49 @@ const (
 	LogShardsEnv = "SHARDS"
 	// NATSWorkersEnv is how many logs are published at the same time.
 	NATSWorkersEnv = "LOGS_NATS_WORKERS"
+	// LogsStreamMaxBytesEnv caps the size of the ingestion stream, in bytes. Unset or not a positive
+	// number means no cap.
+	LogsStreamMaxBytesEnv = "INGEST_STREAM_MAX_BYTES"
 )
+
+// IngestStreamConfig is the definition of the ingestion stream. When the stream reaches its size cap
+// the oldest logs are discarded, so a flood costs the logs that waited longest and publishers are
+// never refused: the queue cannot fill the disk, and what is lost is the backlog, not the system.
+func IngestStreamConfig() jetstream.StreamConfig {
+	maxBytes := int64(-1)
+
+	if n, err := strconv.ParseInt(strings.TrimSpace(os.Getenv(LogsStreamMaxBytesEnv)), 10, 64); err == nil && n > 0 {
+		maxBytes = n
+	}
+
+	return jetstream.StreamConfig{
+		Name:      LogsStreamName,
+		Subjects:  []string{LogsShardSubjects, LogsDLQSubject},
+		Retention: jetstream.WorkQueuePolicy,
+		MaxAge:    logsStreamMaxAge,
+		MaxBytes:  maxBytes,
+		Discard:   jetstream.DiscardOld,
+	}
+}
+
+// EnsureIngestStream makes sure the ingestion stream exists, and leaves it alone when it does. Only the
+// event processor changes its limits (with IngestStreamConfig), so a publisher that starts without the
+// cap in its environment cannot undo it.
+func EnsureIngestStream(ctx context.Context, js jetstream.JetStream) error {
+	if _, err := js.CreateStream(ctx, IngestStreamConfig()); err != nil {
+		if errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) {
+			return nil
+		}
+
+		if _, getErr := js.Stream(ctx, LogsStreamName); getErr == nil {
+			return nil
+		}
+
+		return err
+	}
+
+	return nil
+}
 
 // publishBackoff is how long a log waits before each new attempt to publish it. Past the last one
 // the log is dropped and reported. It is a variable so tests do not have to wait.
@@ -84,12 +127,7 @@ func NewNATSPublisher(ctx context.Context, url, name string, shards int) (*NATSP
 		return nil, fmt.Errorf("creating the JetStream context: %w", err)
 	}
 
-	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name:      LogsStreamName,
-		Subjects:  []string{LogsShardSubjects, LogsDLQSubject},
-		Retention: jetstream.WorkQueuePolicy,
-		MaxAge:    logsStreamMaxAge,
-	}); err != nil {
+	if err := EnsureIngestStream(ctx, js); err != nil {
 		nc.Close()
 
 		return nil, fmt.Errorf("creating the stream: %w", err)
