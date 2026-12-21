@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -264,6 +265,9 @@ func (d *Driver) GroupBy(ctx context.Context, s store.Scope, fields []string, fi
 	if opts.Limit <= 0 {
 		opts.Limit = defaultBucketLimit
 	}
+	// The caller's slice is not ours to rewrite: it may be a package variable, or the one another
+	// store is reading in parallel.
+	fields = slices.Clone(fields)
 	for i, f := range fields {
 		fields[i] = d.aggField(f)
 	}

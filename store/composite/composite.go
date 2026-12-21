@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -200,9 +201,11 @@ func (c *Store) secondaryName(field string) string {
 	return c.cfg.SecondaryField(f_out)
 }
 
+// secondaryNames is always a copy: a store is free to rewrite the names it is handed (OpenSearch
+// swaps in the .keyword form), and the primary reads the same names at the same time.
 func (c *Store) secondaryNames(fields []string) []string {
 	if c.cfg.SecondaryField == nil {
-		return fields
+		return slices.Clone(fields)
 	}
 	out := make([]string, len(fields))
 	for i, f := range fields {
