@@ -62,9 +62,28 @@ func (d *Driver) timeRange(from, to time.Time) map[string]any {
 func (d *Driver) clauseFor(ds store.Dataset, f store.Filter) (map[string]any, bool, error) {
 	if f.Op != store.OpSearch && f.Op != store.OpNotSearch {
 		if f.Op == store.OpEq || f.Op == store.OpNotEq || f.Op == store.OpIn || f.Op == store.OpNotIn {
+			// Document IDs live in OpenSearch's built-in _id metadata regardless
+			// of whether the _source.id field is mapped as text+keyword (older
+			// v11 indices) or keyword (newer v11 indices). Using the native ids
+			// query matches across mixed index mappings without needing .keyword.
+			if f.Field == "id" {
+				if clause, negate, ok, err := idClause(f); ok || err != nil {
+					return clause, negate, err
+				}
+			}
+			// parentId also changed from text+keyword to keyword across v11 alert
+			// index templates. For non-empty exact matches, matching either form
+			// succeeds across both index mappings without shard errors.
+			if f.Field == "parentId" && !(f.Op == store.OpEq && isEmptyValue(f.Value)) {
+				return dualExactClause("parentId", f)
+			}
 			// term/terms match exact tokens: a text-mapped field holds analyzed
 			// tokens, so its exact form is the .keyword subfield.
-			f.Field = d.exactField(f.Field)
+			// Keep bare field name for empty-value OpEq ("must_not exists") so
+			// it works on both text and keyword indices.
+			if !(f.Op == store.OpEq && isEmptyValue(f.Value)) {
+				f.Field = d.exactField(f.Field)
+			}
 		}
 		return filterClause(f)
 	}
@@ -74,6 +93,49 @@ func (d *Driver) clauseFor(ds store.Dataset, f store.Filter) (map[string]any, bo
 	}
 	clause := map[string]any{"match": map[string]any{field: map[string]any{"query": f.Value, "operator": "and"}}}
 	return clause, f.Op == store.OpNotSearch, nil
+}
+
+func idClause(f store.Filter) (map[string]any, bool, bool, error) {
+	switch f.Op {
+	case store.OpEq, store.OpNotEq:
+		if isEmptyValue(f.Value) {
+			return nil, false, false, nil
+		}
+		return map[string]any{"ids": map[string]any{"values": []string{fmt.Sprint(f.Value)}}}, f.Op == store.OpNotEq, true, nil
+	case store.OpIn, store.OpNotIn:
+		vals, err := toSlice(f.Value)
+		if err != nil {
+			return nil, false, true, err
+		}
+		ids := make([]string, len(vals))
+		for i, v := range vals {
+			ids[i] = fmt.Sprint(v)
+		}
+		return map[string]any{"ids": map[string]any{"values": ids}}, f.Op == store.OpNotIn, true, nil
+	default:
+		return nil, false, false, nil
+	}
+}
+
+func dualExactClause(field string, f store.Filter) (map[string]any, bool, error) {
+	rawF := f
+	rawF.Field = field
+	cRaw, negate, err := filterClause(rawF)
+	if err != nil {
+		return nil, false, err
+	}
+	kwF := f
+	kwF.Field = field + ".keyword"
+	cKw, _, err := filterClause(kwF)
+	if err != nil {
+		return nil, false, err
+	}
+	return map[string]any{
+		"bool": map[string]any{
+			"should":               []map[string]any{cRaw, cKw},
+			"minimum_should_match": 1,
+		},
+	}, negate, nil
 }
 
 // filterClause reports whether the clause belongs in must_not rather than filter.
