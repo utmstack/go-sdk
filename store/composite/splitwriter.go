@@ -118,8 +118,9 @@ func (w *splitWriter) docTime(doc []byte) (time.Time, error) {
 		map[string]any{"dataset": w.dataset})
 }
 
-// runHalf closes or flushes both opened halves at once. The primary's failure
-// wins; the secondary's goes through the tolerance policy.
+// runHalf closes or flushes both opened halves at once. Primary and secondary
+// write failures are both surfaced: TolerateSecondary degrades historical reads
+// but must never silently discard failed writes.
 func (w *splitWriter) runHalf(op string, ctx context.Context, fn func(bw store.BulkWriter, ctx context.Context) error) error {
 	w.mu.Lock()
 	sec := w.secondary
@@ -151,11 +152,8 @@ func (w *splitWriter) runHalf(op string, ctx context.Context, fn func(bw store.B
 		return pErr
 	}
 	if lErr, ok := errs["secondary"]; ok {
-		if w.cfg.TolerateSecondary {
-			if w.cfg.OnSecondaryError != nil {
-				w.cfg.OnSecondaryError(op, lErr)
-			}
-			return nil
+		if w.cfg.OnSecondaryError != nil {
+			w.cfg.OnSecondaryError(op, lErr)
 		}
 		return fmt.Errorf("composite: secondary %s: %w", op, lErr)
 	}
