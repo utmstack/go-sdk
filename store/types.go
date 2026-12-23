@@ -82,6 +82,14 @@ type Page struct {
 	Limit  int
 	SortBy string
 	Order  SortOrder
+
+	// Fields optionally projects only the named top-level fields instead of
+	// materialising whole records. Empty returns every field.
+	Fields []string
+
+	// SkipCount omits the total-row count on FetchPage when the caller only
+	// needs the rows (returned total is 0).
+	SkipCount bool
 }
 
 type CalendarUnit string

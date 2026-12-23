@@ -161,6 +161,13 @@ func (c *Store) FetchPage(ctx context.Context, s store.Scope, filters []store.Fi
 
 func (c *Store) secondaryPage(ctx context.Context, s store.Scope, filters []store.Filter, page store.Page) ([]json.RawMessage, int64, error) {
 	page.SortBy = c.secondaryName(page.SortBy)
+	if len(page.Fields) > 0 {
+		remapped := make([]string, len(page.Fields))
+		for i, f := range page.Fields {
+			remapped[i] = c.secondaryName(f)
+		}
+		page.Fields = remapped
+	}
 	rows, total, err := c.cfg.Secondary.FetchPage(ctx, s, c.secondaryFilters(filters), page)
 	if err != nil {
 		return nil, 0, err
@@ -182,7 +189,13 @@ func (c *Store) timePage(ctx context.Context, p plan, filters []store.Filter, pa
 	// Newest first reads the primary, which is the newer, first.
 	firstSecondary := page.Order == store.Asc
 
-	rows1, t1, err := fetch(firstSecondary, page)
+	firstPage := page
+	if page.SkipCount && page.Offset > 0 {
+		// Computing the second store's offset requires the first store's total.
+		firstPage.SkipCount = false
+	}
+
+	rows1, t1, err := fetch(firstSecondary, firstPage)
 	if err != nil {
 		if firstSecondary && c.secondaryFailed("FetchPage", err) {
 			return c.cfg.Primary.FetchPage(ctx, *p.primary, filters, page)
@@ -201,15 +214,21 @@ func (c *Store) timePage(ctx context.Context, p plan, filters []store.Filter, pa
 			next.Offset = 0
 		}
 		rows2, t2, err = fetch(!firstSecondary, next)
-	} else {
+	} else if !page.SkipCount {
 		// The page is full from the first run; the second is only counted.
 		t2, err = c.countOne(ctx, p, !firstSecondary, filters)
 	}
 	if err != nil {
 		if !firstSecondary && c.secondaryFailed("FetchPage", err) {
+			if page.SkipCount {
+				return rows1, 0, nil
+			}
 			return rows1, t1, nil
 		}
 		return nil, 0, c.wrap(!firstSecondary, err)
+	}
+	if page.SkipCount {
+		return append(rows1, rows2...), 0, nil
 	}
 	return append(rows1, rows2...), t1 + t2, nil
 }
@@ -270,7 +289,14 @@ func (c *Store) mergedPage(ctx context.Context, p plan, filters []store.Filter, 
 		rows  []json.RawMessage
 		total int64
 	}
-	head := store.Page{Offset: 0, Limit: window, SortBy: page.SortBy, Order: page.Order}
+	head := store.Page{
+		Offset:    0,
+		Limit:     window,
+		SortBy:    page.SortBy,
+		Order:     page.Order,
+		Fields:    pageFieldsWithSort(page.Fields, page.SortBy),
+		SkipCount: page.SkipCount,
+	}
 	prim, sec, err := fanOut(c, p, "FetchPage", true, func(st store.Store, sc store.Scope, secondary bool) (result, error) {
 		var r result
 		var err error
@@ -285,15 +311,36 @@ func (c *Store) mergedPage(ctx context.Context, p plan, filters []store.Filter, 
 		return nil, 0, err
 	}
 
+	total := prim.total + sec.total
+	if page.SkipCount {
+		total = 0
+	}
 	merged := mergeSorted(prim.rows, sec.rows, page.SortBy, page.Order)
 	if page.Offset >= len(merged) {
-		return nil, prim.total + sec.total, nil
+		return nil, total, nil
 	}
 	end := page.Offset + page.Limit
 	if end > len(merged) {
 		end = len(merged)
 	}
-	return merged[page.Offset:end], prim.total + sec.total, nil
+	return merged[page.Offset:end], total, nil
+}
+
+// pageFieldsWithSort ensures sortBy is included when projecting fields across
+// two stores so mergeSorted always has the key it orders by.
+func pageFieldsWithSort(fields []string, sortBy string) []string {
+	if len(fields) == 0 || sortBy == "" {
+		return fields
+	}
+	for _, f := range fields {
+		if f == sortBy {
+			return fields
+		}
+	}
+	out := make([]string, len(fields)+1)
+	copy(out, fields)
+	out[len(fields)] = sortBy
+	return out
 }
 
 // TopValues is exact when one store answers. When both do, each is asked for

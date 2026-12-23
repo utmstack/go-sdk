@@ -77,6 +77,7 @@ type ClickHouse struct {
 	DataTypeColumn string            `json:"dataTypeColumn,omitempty"`
 	TextColumns    map[string]string `json:"textColumns,omitempty"`
 	IDColumns      map[string]string `json:"idColumns,omitempty"`
+	VersionColumns map[string]string `json:"versionColumns,omitempty"`
 	ColdVolume     string            `json:"coldVolume,omitempty"`
 }
 
@@ -411,6 +412,7 @@ func (b *Built) engine(e Engine, which string, opts Options) (store.Store, error
 			DataTypeColumn: c.DataTypeColumn,
 			TextColumns:    datasetMap(c.TextColumns),
 			IDColumns:      datasetMap(c.IDColumns),
+			VersionColumns: datasetMap(c.VersionColumns),
 			ColdVolume:     c.ColdVolume,
 			OnReject:       opts.OnReject,
 		})

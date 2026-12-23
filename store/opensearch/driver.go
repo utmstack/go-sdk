@@ -133,7 +133,10 @@ func (d *Driver) FetchPage(ctx context.Context, s store.Scope, filters []store.F
 		"from":             page.Offset,
 		"size":             page.Limit,
 		"query":            q,
-		"track_total_hits": true,
+		"track_total_hits": !page.SkipCount,
+	}
+	if len(page.Fields) > 0 {
+		body["_source"] = page.Fields
 	}
 	// Newest first when no sort is named, which is what the ClickHouse driver
 	// does; without it the order is whatever the index holds.
@@ -153,6 +156,9 @@ func (d *Driver) FetchPage(ctx context.Context, s store.Scope, filters []store.F
 	docs, err := sources(res.Hits.Hits)
 	if err != nil {
 		return nil, 0, err
+	}
+	if page.SkipCount {
+		return docs, 0, nil
 	}
 	return docs, res.Hits.Total.Value, nil
 }
