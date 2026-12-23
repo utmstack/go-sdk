@@ -544,3 +544,141 @@ func TestLiveEnableTieringOnAnExistingTable(t *testing.T) {
 		t.Fatalf("rows changed across the migration: %d -> %d", before, after)
 	}
 }
+
+func TestLiveVersionedReplacingMergeTreeReadsAndProjection(t *testing.T) {
+	addr := os.Getenv("CLICKHOUSE_ADDR")
+	if addr == "" {
+		t.Skip("set CLICKHOUSE_ADDR to run the live driver tests")
+	}
+	ctx := context.Background()
+	const ds store.Dataset = "alerts_versioned"
+	table := "alerts_versioned_test"
+
+	d, err := ch.New(ch.Config{
+		Addr:           []string{addr},
+		Database:       "utmstack",
+		Username:       "default",
+		Password:       os.Getenv("CLICKHOUSE_PASSWORD"),
+		Tables:         map[store.Dataset]string{ds: table},
+		TenantColumn:   "tenantId",
+		TimeColumn:     "@timestamp",
+		IDColumns:      map[store.Dataset]string{ds: "id"},
+		VersionColumns: map[store.Dataset]string{ds: "lastUpdate"},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = d.Exec(context.Background(), "DROP TABLE IF EXISTS utmstack."+table)
+		_ = d.Close()
+	})
+
+	_ = d.Exec(ctx, "DROP TABLE IF EXISTS utmstack."+table)
+	ddl := `CREATE TABLE utmstack.` + table + ` (
+		tenantId LowCardinality(String),
+		` + "`@timestamp`" + ` DateTime64(3, 'UTC'),
+		id String,
+		name String,
+		lastUpdate DateTime64(3, 'UTC') DEFAULT toDateTime64(0, 3, 'UTC'),
+		status LowCardinality(String) DEFAULT '',
+		parentId String DEFAULT '',
+		lastEvent JSON(max_dynamic_paths = 64),
+		events Array(JSON),
+		INDEX idx_id id TYPE bloom_filter(0.01) GRANULARITY 1
+	) ENGINE = ReplacingMergeTree(lastUpdate)
+	PARTITION BY toYYYYMM(` + "`@timestamp`" + `)
+	ORDER BY (tenantId, name, ` + "`@timestamp`" + `, id)
+	SETTINGS index_granularity = 8192`
+	if err := d.Exec(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+
+	sc := store.Scope{Tenant: "tenant-ver", Dataset: ds}
+	t1 := "2026-12-20 10:00:00.000"
+	t2 := "2026-12-20 11:00:00.000"
+
+	// Insert alert a1 initially Open, then update a1 to Completed in a separate part,
+	// and insert alert a2 remaining Open.
+	for _, doc := range []map[string]any{
+		{"id": "a1", "name": "Rule A", "@timestamp": t1, "lastUpdate": "2026-12-20 10:00:00.000", "status": "Open", "parentId": "", "lastEvent": map[string]any{"msg": "big1"}, "events": []map[string]any{{"raw": "e1"}}},
+		{"id": "a2", "name": "Rule A", "@timestamp": t2, "lastUpdate": "2026-12-20 11:00:00.000", "status": "Open", "parentId": "", "lastEvent": map[string]any{"msg": "big2"}, "events": []map[string]any{{"raw": "e2"}}},
+	} {
+		if err := d.Insert(ctx, sc, doc["id"].(string), doc); err != nil {
+			t.Fatalf("Insert initial: %v", err)
+		}
+	}
+	if err := d.Insert(ctx, sc, "a1", map[string]any{
+		"id": "a1", "name": "Rule A", "@timestamp": t1, "lastUpdate": "2026-12-20 12:00:00.000", "status": "Completed", "parentId": "", "lastEvent": map[string]any{"msg": "big1"}, "events": []map[string]any{{"raw": "e1"}},
+	}); err != nil {
+		t.Fatalf("Insert updated a1: %v", err)
+	}
+
+	// 1. FetchByID must return latest version (Completed), not stale Open.
+	raw, err := d.FetchByID(ctx, sc, "a1")
+	if err != nil {
+		t.Fatalf("FetchByID(a1): %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("unmarshal a1: %v", err)
+	}
+	if m["status"] != "Completed" {
+		t.Fatalf("FetchByID(a1) status = %v, want Completed", m["status"])
+	}
+
+	// 2. Filtering by id IN (a1, a2) AND status = Open must return ONLY a2 (not stale Open version of a1).
+	rows, total, err := d.FetchPage(ctx, sc, []store.Filter{
+		{Field: "id", Op: store.OpIn, Value: []string{"a1", "a2"}},
+		{Field: "status", Op: store.OpEq, Value: "Open"},
+	}, store.Page{Limit: 10})
+	if err != nil {
+		t.Fatalf("FetchPage id IN + status: %v", err)
+	}
+	if total != 1 || len(rows) != 1 {
+		t.Fatalf("id IN + status=Open: got total=%d rows=%d, want 1/1", total, len(rows))
+	}
+	var r0 map[string]any
+	_ = json.Unmarshal(rows[0], &r0)
+	if r0["id"] != "a2" {
+		t.Fatalf("got id=%v, want a2", r0["id"])
+	}
+
+	// 3. General FetchPage (Phase 1 FINAL + Phase 2 final=0) for status=Open returns ONLY a2 with full events.
+	rows, total, err = d.FetchPage(ctx, sc, []store.Filter{
+		{Field: "status", Op: store.OpEq, Value: "Open"},
+	}, store.Page{Limit: 10})
+	if err != nil {
+		t.Fatalf("FetchPage general status=Open: %v", err)
+	}
+	if total != 1 || len(rows) != 1 {
+		t.Fatalf("general status=Open: got total=%d rows=%d, want 1/1", total, len(rows))
+	}
+	var full map[string]any
+	_ = json.Unmarshal(rows[0], &full)
+	if full["id"] != "a2" || full["events"] == nil {
+		t.Fatalf("general status=Open row = %s, want a2 with events", rows[0])
+	}
+
+	// 4. Projected Fields + SkipCount omits wide columns (events, lastEvent).
+	projRows, projTotal, err := d.FetchPage(ctx, sc, []store.Filter{
+		{Field: "name", Op: store.OpEq, Value: "Rule A"},
+		{Field: "parentId", Op: store.OpEq, Value: ""},
+	}, store.Page{Limit: 1, Fields: []string{"id", "status"}, SkipCount: true})
+	if err != nil {
+		t.Fatalf("FetchPage projected: %v", err)
+	}
+	if projTotal != 0 || len(projRows) != 1 {
+		t.Fatalf("projected got total=%d rows=%d", projTotal, len(projRows))
+	}
+	var proj map[string]any
+	_ = json.Unmarshal(projRows[0], &proj)
+	if proj["id"] != "a2" || proj["status"] != "Open" {
+		t.Fatalf("projected row = %s, want id=a2 status=Open", projRows[0])
+	}
+	if _, hasEvents := proj["events"]; hasEvents {
+		t.Fatalf("projected row unexpectedly included events: %s", projRows[0])
+	}
+	if _, hasLastEvent := proj["lastEvent"]; hasLastEvent {
+		t.Fatalf("projected row unexpectedly included lastEvent: %s", projRows[0])
+	}
+}

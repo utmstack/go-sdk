@@ -117,9 +117,13 @@ func TestParseRejectsAnUnknownField(t *testing.T) {
 }
 
 func TestParseAcceptsJSONToo(t *testing.T) {
-	raw := `{"primary":{"engine":"clickhouse","clickhouse":{"addr":["h:9000"],"tenantColumn":"t","tables":{"logs":"logs"}}}}`
-	if _, err := Parse([]byte(raw)); err != nil {
+	raw := `{"primary":{"engine":"clickhouse","clickhouse":{"addr":["h:9000"],"tenantColumn":"t","tables":{"logs":"logs","alerts":"alerts"},"idColumns":{"alerts":"id"},"versionColumns":{"alerts":"lastUpdate"}}}}`
+	cfg, err := Parse([]byte(raw))
+	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.Primary.ClickHouse.VersionColumns["alerts"] != "lastUpdate" {
+		t.Fatalf("versionColumns = %v, want alerts=lastUpdate", cfg.Primary.ClickHouse.VersionColumns)
 	}
 }
 

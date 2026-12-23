@@ -53,6 +53,13 @@ type Config struct {
 	// costs that.
 	IDColumns map[store.Dataset]string
 
+	// VersionColumns names, per dataset, the ReplacingMergeTree version column
+	// (e.g. "lastUpdate" for alerts). When paired with IDColumns, reads avoid
+	// ClickHouse's global FINAL + PrimaryKeyExpand on wide record fetches by
+	// deduplicating selected IDs with SETTINGS final = 0 and
+	// ORDER BY <version> DESC LIMIT 1 BY <tenant>, <id>.
+	VersionColumns map[store.Dataset]string
+
 	// TimeColumn bounds Scope.From/To. Defaults to "@timestamp".
 	TimeColumn string
 
