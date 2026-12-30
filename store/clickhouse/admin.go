@@ -2,6 +2,7 @@ package clickhouse
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -54,10 +55,32 @@ func (d *Driver) DescribeFields(ctx context.Context, s store.Scope) ([]store.Fie
 		return nil, err
 	}
 
+	return d.appendJSONPaths(ctx, s, out, jsonCols, d.jsonPaths)
+}
+
+// appendJSONPaths enriches declared table columns with dynamically discovered
+// JSON paths. If discovery fails for a column due to ClickHouse timeout or
+// memory limits on very large tables, declared columns (such as raw, dataType,
+// severity, etc.) are still returned so search and filtering keep working.
+// Caller context cancellation and missing-tenant errors are always propagated.
+func (d *Driver) appendJSONPaths(
+	ctx context.Context,
+	s store.Scope,
+	declared []store.Field,
+	jsonCols []string,
+	discover func(context.Context, store.Scope, string) ([]store.Field, error),
+) ([]store.Field, error) {
+	out := declared
 	for _, jc := range jsonCols {
-		paths, err := d.jsonPaths(ctx, s, jc)
+		paths, err := discover(ctx, s, jc)
 		if err != nil {
-			return nil, err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(err, store.ErrNoTenant) {
+				return nil, err
+			}
+			continue
 		}
 		out = append(out, paths...)
 	}
@@ -66,12 +89,19 @@ func (d *Driver) DescribeFields(ctx context.Context, s store.Scope) ([]store.Fie
 
 const (
 	// jsonPathsWindow is how far back path discovery looks when the scope sets
-	// no start of its own. A field that only ever appeared in older records is
-	// not offered, which is the price of not reading the whole table.
-	jsonPathsWindow = 90 * 24 * time.Hour
+	// no start of its own. Keeping it to 7 days limits partition pruning to 1-2
+	// monthly partitions instead of scanning 90 days across tens of millions of
+	// rows.
+	jsonPathsWindow = 7 * 24 * time.Hour
 
 	// jsonPathsSample is how many records are read for each data type.
-	jsonPathsSample = 500
+	jsonPathsSample = 100
+
+	// jsonPathsTimeout and jsonPathsMaxMemory cap dynamic JSON path discovery
+	// per column so a huge table never stalls or OOMs ClickHouse during field
+	// discovery.
+	jsonPathsTimeout   = 10 * time.Second
+	jsonPathsMaxMemory = 512 * 1024 * 1024
 )
 
 // jsonPaths asks the data what shape it has. A path that appears with more than
@@ -90,12 +120,16 @@ func (d *Driver) jsonPaths(ctx context.Context, s store.Scope, col string) ([]st
 	if err != nil {
 		return nil, err
 	}
-	// One reader thread: each one reserves its own buffer for the JSON column,
-	// and a record with a very large value turns that into 256 MiB per thread.
-	// Measured on a 188,000-record table, one thread used 79 MiB in ten runs out
-	// of ten, while the default failed two runs in nine against a 1.5 GiB cap.
-	ctx = clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{"max_threads": 1}))
-	rows, err := d.conn.Query(ctx, q, args...)
+	// Bound execution time and memory per JSON column and read on one thread so
+	// field discovery can never OOM ClickHouse or stall Log Explorer loads.
+	jctx, cancel := context.WithTimeout(ctx, jsonPathsTimeout)
+	defer cancel()
+	jctx = clickhouse.Context(jctx, clickhouse.WithSettings(clickhouse.Settings{
+		"max_threads":        1,
+		"max_execution_time": int(jsonPathsTimeout / time.Second),
+		"max_memory_usage":   jsonPathsMaxMemory,
+	}))
+	rows, err := d.conn.Query(jctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse: json paths: %w", err)
 	}

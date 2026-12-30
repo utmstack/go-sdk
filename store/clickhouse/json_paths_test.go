@@ -1,6 +1,8 @@
 package clickhouse
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -71,5 +73,63 @@ func TestJSONPathsQueryRefusesAnUnscopedTenant(t *testing.T) {
 	d := pathsDriver(Config{})
 	if _, _, err := d.jsonPathsQuery(store.Scope{Dataset: "logs"}, "log", time.Now()); err == nil {
 		t.Fatal("a query with no tenant must not be built")
+	}
+}
+
+func TestAppendJSONPathsDegradesGracefullyOnColumnFailure(t *testing.T) {
+	d := pathsDriver(Config{})
+	declared := []store.Field{
+		{Name: "raw", Type: "String", Filterable: true, Searchable: true},
+		{Name: "dataType", Type: "LowCardinality(String)", Filterable: true, Searchable: true},
+	}
+
+	got, err := d.appendJSONPaths(
+		context.Background(),
+		store.Scope{Tenant: "t1", Dataset: "logs"},
+		declared,
+		[]string{"origin", "log"},
+		func(_ context.Context, _ store.Scope, col string) ([]store.Field, error) {
+			if col == "origin" {
+				return []store.Field{{Name: "origin.ip", Type: "String", Filterable: true, Searchable: true}}, nil
+			}
+			return nil, errors.New("clickhouse: memory limit exceeded (code 241)")
+		},
+	)
+	if err != nil {
+		t.Fatalf("appendJSONPaths returned error on non-fatal jsonPaths failure: %v", err)
+	}
+	if len(got) != 3 || got[0].Name != "raw" || got[1].Name != "dataType" || got[2].Name != "origin.ip" {
+		t.Fatalf("got fields %+v, want [raw, dataType, origin.ip]", got)
+	}
+}
+
+func TestAppendJSONPathsPropagatesNoTenantAndCancellation(t *testing.T) {
+	d := pathsDriver(Config{})
+	declared := []store.Field{{Name: "raw", Type: "String"}}
+
+	if _, err := d.appendJSONPaths(
+		context.Background(),
+		store.Scope{Dataset: "logs"},
+		declared,
+		[]string{"log"},
+		func(_ context.Context, _ store.Scope, _ string) ([]store.Field, error) {
+			return nil, store.ErrNoTenant
+		},
+	); !errors.Is(err, store.ErrNoTenant) {
+		t.Fatalf("got err = %v, want store.ErrNoTenant", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := d.appendJSONPaths(
+		ctx,
+		store.Scope{Tenant: "t1", Dataset: "logs"},
+		declared,
+		[]string{"log"},
+		func(ctx context.Context, _ store.Scope, _ string) ([]store.Field, error) {
+			return nil, ctx.Err()
+		},
+	); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got err = %v, want context.Canceled", err)
 	}
 }
