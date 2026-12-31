@@ -1,15 +1,21 @@
 package opensearch
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"math"
+	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
+	sdkos "github.com/threatwinds/go-sdk/os"
 	"github.com/utmstack/go-sdk/v2/store"
 )
 
 // buildQuery is the only place the tenant term is added, so no caller can skip it.
-func (d *Driver) buildQuery(s store.Scope, filters []store.Filter) (map[string]any, error) {
+func (d *Driver) buildQuery(ctx context.Context, idx []string, s store.Scope, filters []store.Filter) (map[string]any, error) {
 	if s.Tenant == "" {
 		return nil, store.ErrNoTenant
 	}
@@ -25,9 +31,12 @@ func (d *Driver) buildQuery(s store.Scope, filters []store.Filter) (map[string]a
 	}
 
 	for _, f := range filters {
-		clause, negate, err := d.clauseFor(s.Dataset, f)
+		clause, negate, err := d.clauseForIdx(ctx, idx, s.Dataset, f)
 		if err != nil {
 			return nil, err
+		}
+		if clause == nil {
+			continue
 		}
 		if negate {
 			mustNot = append(mustNot, clause)
@@ -60,6 +69,10 @@ func (d *Driver) timeRange(from, to time.Time) map[string]any {
 // clauseFor handles the one operator that names no field, and leaves the rest
 // to filterClause.
 func (d *Driver) clauseFor(ds store.Dataset, f store.Filter) (map[string]any, bool, error) {
+	return d.clauseForIdx(context.Background(), nil, ds, f)
+}
+
+func (d *Driver) clauseForIdx(ctx context.Context, idx []string, ds store.Dataset, f store.Filter) (map[string]any, bool, error) {
 	if f.Op != store.OpSearch && f.Op != store.OpNotSearch {
 		if f.Op == store.OpEq || f.Op == store.OpNotEq || f.Op == store.OpIn || f.Op == store.OpNotIn {
 			// Document IDs live in OpenSearch's built-in _id metadata regardless
@@ -77,12 +90,56 @@ func (d *Driver) clauseFor(ds store.Dataset, f store.Filter) (map[string]any, bo
 			if f.Field == "parentId" && !(f.Op == store.OpEq && isEmptyValue(f.Value)) {
 				return dualExactClause("parentId", f)
 			}
+		}
+
+		// Guard typed OpenSearch fields (numeric, ip) against unparseable string
+		// filter values (e.g. severity="info" or status="Merged" on numeric v11
+		// alert indices), which would otherwise fail all shards with HTTP 400.
+		if info, ok := d.lookupField(ctx, idx, f.Field); ok {
+			if isNumericOnly(info) {
+				if clause, negate, handled, err := guardTypedFilter(f, func(v any) bool {
+					return isValidNumericValue(info.Type, v)
+				}); handled || err != nil {
+					return clause, negate, err
+				}
+				// Re-check slice filters after pruning invalid elements.
+				if f.Op == store.OpIn || f.Op == store.OpNotIn || f.Op == store.OpContainsAny || f.Op == store.OpNotContainsAny {
+					if filtered, ok := filterValidSlice(f.Value, func(v any) bool {
+						return isValidNumericValue(info.Type, v)
+					}); ok {
+						f.Value = filtered
+					}
+				}
+			} else if isIPOnly(info) && (f.Op == store.OpEq || f.Op == store.OpNotEq || f.Op == store.OpIn || f.Op == store.OpNotIn) {
+				if clause, negate, handled, err := guardTypedFilter(f, isValidIPValue); handled || err != nil {
+					return clause, negate, err
+				}
+				if f.Op == store.OpIn || f.Op == store.OpNotIn {
+					if filtered, ok := filterValidSlice(f.Value, isValidIPValue); ok {
+						f.Value = filtered
+					}
+				}
+			}
+		}
+
+		if f.Op == store.OpEq || f.Op == store.OpNotEq || f.Op == store.OpIn || f.Op == store.OpNotIn {
 			// term/terms match exact tokens: a text-mapped field holds analyzed
 			// tokens, so its exact form is the .keyword subfield.
 			// Keep bare field name for empty-value OpEq ("must_not exists") so
 			// it works on both text and keyword indices.
 			if !(f.Op == store.OpEq && isEmptyValue(f.Value)) {
-				f.Field = d.exactField(f.Field)
+				f.Field = d.exactFieldFor(ctx, idx, f.Field)
+			}
+		} else if f.Op == store.OpStartsWith || f.Op == store.OpNotStartsWith || f.Op == store.OpEndsWith || f.Op == store.OpNotEndsWith {
+			// prefix/wildcard need an unanalyzed string field: use .keyword on
+			// text fields and also on ip fields that expose a .keyword subfield
+			// (OpenSearch rejects prefix/wildcard directly on ip fields).
+			if info, ok := d.lookupField(ctx, idx, f.Field); ok && isIPOnly(info) {
+				if _, hasKw := info.Fields["keyword"]; hasKw && !strings.HasSuffix(f.Field, ".keyword") {
+					f.Field = f.Field + ".keyword"
+				}
+			} else {
+				f.Field = d.exactFieldFor(ctx, idx, f.Field)
 			}
 		}
 		return filterClause(f)
@@ -93,6 +150,173 @@ func (d *Driver) clauseFor(ds store.Dataset, f store.Filter) (map[string]any, bo
 	}
 	clause := map[string]any{"match": map[string]any{field: map[string]any{"query": f.Value, "operator": "and"}}}
 	return clause, f.Op == store.OpNotSearch, nil
+}
+
+func isNumericOnly(info sdkos.FieldInfo) bool {
+	if len(info.ConflictTypes) > 0 {
+		for typ := range info.ConflictTypes {
+			if sdkos.GetFieldTypeCategory(typ) != sdkos.CategoryNumeric {
+				return false
+			}
+		}
+		return true
+	}
+	return sdkos.GetFieldTypeCategory(info.Type) == sdkos.CategoryNumeric
+}
+
+func isIPOnly(info sdkos.FieldInfo) bool {
+	if len(info.ConflictTypes) > 0 {
+		for typ := range info.ConflictTypes {
+			if typ != "ip" {
+				return false
+			}
+		}
+		return true
+	}
+	return info.Type == "ip"
+}
+
+func isValidNumericValue(fieldType string, v any) bool {
+	switch t := v.(type) {
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return true
+	case float32:
+		return !math.IsNaN(float64(t)) && !math.IsInf(float64(t), 0)
+	case float64:
+		return !math.IsNaN(t) && !math.IsInf(t, 0)
+	case json.Number:
+		return isValidNumericString(fieldType, string(t))
+	case string:
+		return isValidNumericString(fieldType, t)
+	case *string:
+		return t != nil && isValidNumericString(fieldType, *t)
+	default:
+		return false
+	}
+}
+
+func isValidNumericString(fieldType, s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	switch fieldType {
+	case "unsigned_long":
+		_, err := strconv.ParseUint(s, 10, 64)
+		return err == nil
+	case "long", "integer", "short", "byte", "token_count":
+		_, err := strconv.ParseInt(s, 10, 64)
+		return err == nil
+	default:
+		f, err := strconv.ParseFloat(s, 64)
+		return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+	}
+}
+
+func isValidIPValue(v any) bool {
+	var s string
+	switch t := v.(type) {
+	case string:
+		s = t
+	case *string:
+		if t == nil {
+			return false
+		}
+		s = *t
+	default:
+		return false
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(s); err == nil {
+		return true
+	}
+	if _, err := netip.ParsePrefix(s); err == nil {
+		return true
+	}
+	return false
+}
+
+// guardTypedFilter short-circuits filters whose values cannot parse into the
+// target OpenSearch field type. A positive impossible filter becomes match_none;
+// a negated impossible filter returns (nil, false, true, nil) so the caller
+// omits it (matching all documents, since no valid typed value equals an
+// unparseable string).
+func guardTypedFilter(f store.Filter, valid func(any) bool) (map[string]any, bool, bool, error) {
+	matchNone := map[string]any{"match_none": map[string]any{}}
+	switch f.Op {
+	case store.OpEq:
+		if isEmptyValue(f.Value) {
+			return nil, false, false, nil
+		}
+		if !valid(f.Value) {
+			return matchNone, false, true, nil
+		}
+	case store.OpNotEq:
+		if isEmptyValue(f.Value) {
+			return nil, false, false, nil
+		}
+		if !valid(f.Value) {
+			return nil, false, true, nil
+		}
+	case store.OpContains:
+		if !valid(f.Value) {
+			return matchNone, false, true, nil
+		}
+	case store.OpNotContains:
+		if !valid(f.Value) {
+			return nil, false, true, nil
+		}
+	case store.OpGt, store.OpGte, store.OpLt, store.OpLte:
+		if !valid(f.Value) {
+			return matchNone, false, true, nil
+		}
+	case store.OpBetween, store.OpNotBetween:
+		vals, err := toSlice(f.Value)
+		if err != nil || len(vals) != 2 {
+			return nil, false, false, nil
+		}
+		if !valid(vals[0]) || !valid(vals[1]) {
+			if f.Op == store.OpNotBetween {
+				return nil, false, true, nil
+			}
+			return matchNone, false, true, nil
+		}
+	case store.OpIn, store.OpNotIn, store.OpContainsAny, store.OpNotContainsAny:
+		vals, err := toSlice(f.Value)
+		if err != nil {
+			return nil, false, false, nil
+		}
+		kept := 0
+		for _, v := range vals {
+			if valid(v) {
+				kept++
+			}
+		}
+		if kept == 0 {
+			if f.Op == store.OpNotIn || f.Op == store.OpNotContainsAny {
+				return nil, false, true, nil
+			}
+			return matchNone, false, true, nil
+		}
+	}
+	return nil, false, false, nil
+}
+
+func filterValidSlice(v any, valid func(any) bool) ([]any, bool) {
+	vals, err := toSlice(v)
+	if err != nil {
+		return nil, false
+	}
+	out := make([]any, 0, len(vals))
+	for _, elem := range vals {
+		if valid(elem) {
+			out = append(out, elem)
+		}
+	}
+	return out, true
 }
 
 func idClause(f store.Filter) (map[string]any, bool, bool, error) {

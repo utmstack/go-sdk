@@ -49,7 +49,7 @@ func (d *Driver) Flush(ctx context.Context, dataset store.Dataset) error {
 // Drop deletes by query rather than dropping indices, so a scoped delete can
 // never reach another tenant's records sharing the same index.
 func (d *Driver) Drop(ctx context.Context, s store.Scope) (int64, error) {
-	idx, q, err := d.prepare(s, nil)
+	idx, q, err := d.prepare(ctx, s, nil)
 	if err != nil {
 		return 0, err
 	}
