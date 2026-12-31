@@ -3,6 +3,7 @@ package composite
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -13,18 +14,30 @@ import (
 	"github.com/utmstack/go-sdk/v2/store"
 )
 
-const clickhouseTimeReference = "2006-01-02 15:04:05"
+const (
+	clickhouseTimeReference = "2006-01-02 15:04:05"
+	ownershipCheckChunk     = 250
+)
+
+type pendingPreCutover struct {
+	scope store.Scope
+	id    string
+	doc   []byte
+}
 
 // splitWriter sends each record of a bulk write to whichever store holds it:
-// a record older than Cutover goes to the secondary, the rest to the primary.
-// The document keeps its own shape; only the scope is adjusted per store.
+// a record from Cutover on goes straight to the primary; a record older than
+// Cutover is checked in batch against the primary on Flush/Close so a primary
+// record with a drifted cutover or backdated timestamp is still updated in the
+// primary instead of being rejected by the secondary.
 type splitWriter struct {
 	cfg     Config
 	dataset store.Dataset
 	primary store.BulkWriter
 
-	mu        sync.Mutex
-	secondary store.BulkWriter
+	mu         sync.Mutex
+	secondary  store.BulkWriter
+	preCutover []pendingPreCutover
 }
 
 var _ store.BulkWriter = (*splitWriter)(nil)
@@ -66,30 +79,122 @@ func (w *splitWriter) Write(s store.Scope, doc []byte) error {
 	}
 
 	if w.secondaryHolds(t) {
-		// The secondary has no tenant field: the scope is concrete to it, and
-		// its end is clamped to Cutover like a read.
-		ss := s
-		if ss.Tenant == store.AllTenants {
-			ss.Tenant = w.cfg.SecondaryTenant
+		id := gjson.GetBytes(doc, "id").String()
+		if id != "" {
+			w.mu.Lock()
+			w.preCutover = append(w.preCutover, pendingPreCutover{
+				scope: s,
+				id:    id,
+				doc:   append([]byte(nil), doc...),
+			})
+			w.mu.Unlock()
+			return nil
 		}
-		if ss.To.IsZero() {
-			ss.To = w.cfg.Cutover
-		}
-		if w.cfg.SecondaryWriteDoc != nil {
-			doc = w.cfg.SecondaryWriteDoc(json.RawMessage(doc))
-		}
-		h, err := w.secondaryHalf()
-		if err != nil {
-			return err
-		}
-		if err := h.Write(ss, doc); err != nil {
-			return fmt.Errorf("composite: secondary bulk write: %w", err)
-		}
-		return nil
+		return w.writeSecondary(s, doc)
 	}
 
 	if err := w.primary.Write(s, doc); err != nil {
 		return fmt.Errorf("composite: primary bulk write: %w", err)
+	}
+	return nil
+}
+
+func (w *splitWriter) writeSecondary(s store.Scope, doc []byte) error {
+	// The secondary has no tenant field: the scope is concrete to it, and
+	// its end is clamped to Cutover like a read.
+	ss := s
+	if ss.Tenant == store.AllTenants {
+		ss.Tenant = w.cfg.SecondaryTenant
+	}
+	if ss.To.IsZero() {
+		ss.To = w.cfg.Cutover
+	}
+	if w.cfg.SecondaryWriteDoc != nil {
+		doc = w.cfg.SecondaryWriteDoc(json.RawMessage(doc))
+	}
+	h, err := w.secondaryHalf()
+	if err != nil {
+		return err
+	}
+	if err := h.Write(ss, doc); err != nil {
+		return fmt.Errorf("composite: secondary bulk write: %w", err)
+	}
+	return nil
+}
+
+func (w *splitWriter) takePreCutover() []pendingPreCutover {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.preCutover) == 0 {
+		return nil
+	}
+	pending := w.preCutover
+	w.preCutover = nil
+	return pending
+}
+
+// routePreCutover resolves pre-cutover records against Primary in batched ID
+// lookups so a record that actually resides in Primary (e.g. due to a drifted
+// cutover or backdated timestamp) is written back to Primary instead of being
+// misrouted to Secondary.
+func (w *splitWriter) routePreCutover(ctx context.Context) error {
+	pending := w.takePreCutover()
+	if len(pending) == 0 {
+		return nil
+	}
+
+	idsByTenant := make(map[string][]string)
+	seenByTenant := make(map[string]map[string]struct{})
+	for _, p := range pending {
+		seen, ok := seenByTenant[p.scope.Tenant]
+		if !ok {
+			seen = make(map[string]struct{})
+			seenByTenant[p.scope.Tenant] = seen
+		}
+		if _, dup := seen[p.id]; dup {
+			continue
+		}
+		seen[p.id] = struct{}{}
+		idsByTenant[p.scope.Tenant] = append(idsByTenant[p.scope.Tenant], p.id)
+	}
+
+	inPrimary := make(map[string]map[string]bool, len(idsByTenant))
+	for tenant, ids := range idsByTenant {
+		owned := make(map[string]bool)
+		inPrimary[tenant] = owned
+		scope := store.Scope{Tenant: tenant, Dataset: w.dataset}
+		for start := 0; start < len(ids); start += ownershipCheckChunk {
+			end := min(start+ownershipCheckChunk, len(ids))
+			chunk := ids[start:end]
+			rows, _, err := w.cfg.Primary.FetchPage(ctx, scope, []store.Filter{
+				{Field: "id", Op: store.OpIn, Value: chunk},
+			}, store.Page{
+				Offset:    0,
+				Limit:     len(chunk),
+				Fields:    []string{"id"},
+				SkipCount: true,
+			})
+			if err != nil {
+				return fmt.Errorf("composite: check primary ownership before secondary write: %w", err)
+			}
+			for _, row := range rows {
+				if id := gjson.GetBytes(row, "id").String(); id != "" {
+					owned[id] = true
+				}
+			}
+		}
+	}
+
+	for _, p := range pending {
+		if inPrimary[p.scope.Tenant][p.id] {
+			if err := w.primary.Write(p.scope, p.doc); err != nil {
+				return fmt.Errorf("composite: primary bulk write: %w", err)
+			}
+			continue
+		}
+		if err := w.writeSecondary(p.scope, p.doc); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -161,6 +266,9 @@ func (w *splitWriter) runHalf(op string, ctx context.Context, fn func(bw store.B
 }
 
 func (w *splitWriter) Flush(ctx context.Context) error {
+	if err := w.routePreCutover(ctx); err != nil {
+		return err
+	}
 	return w.runHalf("bulk flush", ctx, func(bw store.BulkWriter, ctx context.Context) error {
 		return bw.Flush(ctx)
 	})
@@ -168,7 +276,9 @@ func (w *splitWriter) Flush(ctx context.Context) error {
 
 // Close releases both halves' queues.
 func (w *splitWriter) Close(ctx context.Context) error {
-	return w.runHalf("bulk close", ctx, func(bw store.BulkWriter, ctx context.Context) error {
+	routeErr := w.routePreCutover(ctx)
+	closeErr := w.runHalf("bulk close", ctx, func(bw store.BulkWriter, ctx context.Context) error {
 		return bw.Close(ctx)
 	})
+	return errors.Join(routeErr, closeErr)
 }

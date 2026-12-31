@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,9 +43,10 @@ type Config struct {
 
 // Driver holds no connection: the os package keeps a process-wide client.
 type Driver struct {
-	cfg    Config
-	mapper *sdkos.FieldMapper
-	now    func() time.Time
+	cfg          Config
+	mapper       *sdkos.FieldMapper
+	mappingFetch func(ctx context.Context, pattern string) (*sdkos.MergedMapping, error)
+	now          func() time.Time
 }
 
 func New(cfg Config) (*Driver, error) {
@@ -57,13 +59,19 @@ func New(cfg Config) (*Driver, error) {
 	if cfg.TimestampField == "" {
 		cfg.TimestampField = DefaultTimestampField
 	}
-	return &Driver{cfg: cfg, mapper: sdkos.NewFieldMapper(), now: time.Now}, nil
+	mapper := sdkos.NewFieldMapper()
+	return &Driver{
+		cfg:          cfg,
+		mapper:       mapper,
+		mappingFetch: mapper.GetMergedMapping,
+		now:          time.Now,
+	}, nil
 }
 
 var _ store.Store = (*Driver)(nil)
 
 func (d *Driver) Count(ctx context.Context, s store.Scope, filters []store.Filter) (int64, error) {
-	idx, q, err := d.prepare(s, filters)
+	idx, q, err := d.prepare(ctx, s, filters)
 	if err != nil {
 		return 0, err
 	}
@@ -90,7 +98,7 @@ func (d *Driver) FetchByID(ctx context.Context, s store.Scope, id string) (json.
 	if id == "" {
 		return nil, fmt.Errorf("opensearch: FetchByID needs an id")
 	}
-	idx, q, err := d.prepare(s, nil)
+	idx, q, err := d.prepare(ctx, s, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -111,12 +119,12 @@ func (d *Driver) FetchN(ctx context.Context, s store.Scope, filters []store.Filt
 	if n <= 0 {
 		return nil, nil
 	}
-	idx, q, err := d.prepare(s, filters)
+	idx, q, err := d.prepare(ctx, s, filters)
 	if err != nil {
 		return nil, err
 	}
 	res, err := sdkos.RawSearch(ctx, idx, map[string]any{
-		"size": n, "query": q, "sort": d.sortClause(d.cfg.TimestampField, store.Desc),
+		"size": n, "query": q, "sort": d.sortClauseFor(ctx, idx, d.cfg.TimestampField, store.Desc),
 	})
 	if err != nil {
 		return nil, err
@@ -125,7 +133,7 @@ func (d *Driver) FetchN(ctx context.Context, s store.Scope, filters []store.Filt
 }
 
 func (d *Driver) FetchPage(ctx context.Context, s store.Scope, filters []store.Filter, page store.Page) ([]json.RawMessage, int64, error) {
-	idx, q, err := d.prepare(s, filters)
+	idx, q, err := d.prepare(ctx, s, filters)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -148,7 +156,7 @@ func (d *Driver) FetchPage(ctx context.Context, s store.Scope, filters []store.F
 	if order == "" {
 		order = store.Desc
 	}
-	body["sort"] = d.sortClause(sortBy, order)
+	body["sort"] = d.sortClauseFor(ctx, idx, sortBy, order)
 	res, err := sdkos.RawSearch(ctx, idx, body)
 	if err != nil {
 		return nil, 0, err
@@ -163,19 +171,95 @@ func (d *Driver) FetchPage(ctx context.Context, s store.Scope, filters []store.F
 	return docs, res.Hits.Total.Value, nil
 }
 
-// exactField picks the exact-match form of a field: the .keyword subfield where
-// the config says the field is text-mapped, field itself otherwise. Shared by
-// aggregations, term/terms filters, and sorts — all of which need the unanalyzed
-// value.
+// lookupField inspects the cached merged OpenSearch mapping for idx and returns
+// the combined FieldInfo for field. Errors (e.g. uninitialized client in tests
+// or missing indices) degrade cleanly to (zero, false) so callers fall back to
+// static KeywordFields.
+func (d *Driver) lookupField(ctx context.Context, idx []string, field string) (sdkos.FieldInfo, bool) {
+	if d.mappingFetch == nil || len(idx) == 0 || field == "" {
+		return sdkos.FieldInfo{}, false
+	}
+	var combined sdkos.FieldInfo
+	var found bool
+	for _, pattern := range idx {
+		merged, err := d.mappingFetch(ctx, pattern)
+		if err != nil || merged == nil {
+			continue
+		}
+		info, ok := merged.GetFieldInfo(field)
+		if !ok {
+			continue
+		}
+		if len(idx) == 1 {
+			return info, true
+		}
+		if !found {
+			combined = sdkos.FieldInfo{
+				BaseField:     info.BaseField,
+				Type:          info.Type,
+				Fields:        maps.Clone(info.Fields),
+				AllowsMatch:   info.AllowsMatch,
+				AllowsTerm:    info.AllowsTerm,
+				HasConflict:   info.HasConflict,
+				ConflictTypes: make(map[string][]string, len(info.ConflictTypes)),
+			}
+			if combined.Fields == nil {
+				combined.Fields = map[string]string{}
+			}
+			for k, v := range info.ConflictTypes {
+				combined.ConflictTypes[k] = slices.Clone(v)
+			}
+			found = true
+			continue
+		}
+		if info.Type != "" && combined.Type != "" && info.Type != combined.Type {
+			combined.HasConflict = true
+		}
+		if info.HasConflict {
+			combined.HasConflict = true
+		}
+		for k, v := range info.Fields {
+			combined.Fields[k] = v
+		}
+		for k, v := range info.ConflictTypes {
+			combined.ConflictTypes[k] = append(combined.ConflictTypes[k], v...)
+		}
+	}
+	return combined, found
+}
+
+// exactField picks the static exact-match form of a field from KeywordFields.
 func (d *Driver) exactField(field string) string {
+	if strings.HasSuffix(field, ".keyword") {
+		return field
+	}
 	if d.cfg.KeywordFields[field] {
 		return field + ".keyword"
 	}
 	return field
 }
 
-// aggField keeps the aggregation-side name; it is exactField.
-func (d *Driver) aggField(field string) string { return d.exactField(field) }
+// exactFieldFor resolves the exact-match form of field against the live cached
+// OpenSearch mappings for idx. A text-mapped field (including one with mixed
+// text/keyword conflict across indices) that exposes a .keyword subfield uses
+// field.keyword; a non-text field (long, keyword, date, ip, etc.) stays bare
+// even if listed in static KeywordFields. When mappings are unavailable, it
+// falls back to static KeywordFields.
+func (d *Driver) exactFieldFor(ctx context.Context, idx []string, field string) string {
+	if strings.HasSuffix(field, ".keyword") {
+		return field
+	}
+	if info, ok := d.lookupField(ctx, idx, field); ok {
+		isText := info.Type == "text" || len(info.ConflictTypes["text"]) > 0
+		if isText {
+			if _, hasKw := info.Fields["keyword"]; hasKw {
+				return field + ".keyword"
+			}
+		}
+		return field
+	}
+	return d.exactField(field)
+}
 
 func (d *Driver) TopValues(ctx context.Context, s store.Scope, field string, filters []store.Filter, n int) ([]store.Bucket, error) {
 	if field == "" {
@@ -184,11 +268,11 @@ func (d *Driver) TopValues(ctx context.Context, s store.Scope, field string, fil
 	if n <= 0 {
 		n = defaultBucketLimit
 	}
-	field = d.aggField(field)
-	idx, q, err := d.prepare(s, filters)
+	idx, q, err := d.prepare(ctx, s, filters)
 	if err != nil {
 		return nil, err
 	}
+	field = d.exactFieldFor(ctx, idx, field)
 	res, err := sdkos.RawSearch(ctx, idx, map[string]any{
 		"size":  0,
 		"query": q,
@@ -212,7 +296,7 @@ func (d *Driver) Timeline(ctx context.Context, s store.Scope, filters []store.Fi
 	if err != nil {
 		return nil, err
 	}
-	idx, q, err := d.prepare(s, filters)
+	idx, q, err := d.prepare(ctx, s, filters)
 	if err != nil {
 		return nil, err
 	}
@@ -234,15 +318,15 @@ func (d *Driver) TimelineByField(ctx context.Context, s store.Scope, field strin
 	if n <= 0 {
 		n = defaultBucketLimit
 	}
-	field = d.aggField(field)
 	hist, err := d.dateHistogram(iv)
 	if err != nil {
 		return nil, err
 	}
-	idx, q, err := d.prepare(s, filters)
+	idx, q, err := d.prepare(ctx, s, filters)
 	if err != nil {
 		return nil, err
 	}
+	field = d.exactFieldFor(ctx, idx, field)
 	res, err := sdkos.RawSearch(ctx, idx, map[string]any{
 		"size":  0,
 		"query": q,
@@ -271,15 +355,15 @@ func (d *Driver) GroupBy(ctx context.Context, s store.Scope, fields []string, fi
 	if opts.Limit <= 0 {
 		opts.Limit = defaultBucketLimit
 	}
+	idx, q, err := d.prepare(ctx, s, filters)
+	if err != nil {
+		return nil, err
+	}
 	// The caller's slice is not ours to rewrite: it may be a package variable, or the one another
 	// store is reading in parallel.
 	fields = slices.Clone(fields)
 	for i, f := range fields {
-		fields[i] = d.aggField(f)
-	}
-	idx, q, err := d.prepare(s, filters)
-	if err != nil {
-		return nil, err
+		fields[i] = d.exactFieldFor(ctx, idx, f)
 	}
 	res, err := sdkos.RawSearch(ctx, idx, map[string]any{
 		"size":  0,
@@ -307,7 +391,7 @@ func (d *Driver) UpdateWhere(ctx context.Context, s store.Scope, filters []store
 	if len(patch) == 0 {
 		return 0, nil
 	}
-	idx, q, err := d.prepare(s, filters)
+	idx, q, err := d.prepare(ctx, s, filters)
 	if err != nil {
 		return 0, err
 	}
@@ -450,8 +534,12 @@ func (d *Driver) diskUsedPct(ctx context.Context) (float64, error) {
 // sortClause marks the timestamp as a date even where an index has no mapping
 // for it, so one stray index in a pattern cannot fail the whole search.
 func (d *Driver) sortClause(field string, order store.SortOrder) []map[string]any {
+	return d.sortClauseFor(context.Background(), nil, field, order)
+}
+
+func (d *Driver) sortClauseFor(ctx context.Context, idx []string, field string, order store.SortOrder) []map[string]any {
 	// Sorting a text field would ask for fielddata; use the .keyword form.
-	field = d.exactField(field)
+	field = d.exactFieldFor(ctx, idx, field)
 	spec := map[string]any{"order": string(order)}
 	if field == d.cfg.TimestampField {
 		spec["unmapped_type"] = "date"
@@ -460,12 +548,12 @@ func (d *Driver) sortClause(field string, order store.SortOrder) []map[string]an
 }
 
 // prepare is the single entry point for reads, so tenant scoping cannot be missed.
-func (d *Driver) prepare(s store.Scope, filters []store.Filter) ([]string, map[string]any, error) {
+func (d *Driver) prepare(ctx context.Context, s store.Scope, filters []store.Filter) ([]string, map[string]any, error) {
 	idx, err := d.cfg.Layout.ReadIndices(s)
 	if err != nil {
 		return nil, nil, err
 	}
-	q, err := d.buildQuery(s, filters)
+	q, err := d.buildQuery(ctx, idx, s, filters)
 	if err != nil {
 		return nil, nil, err
 	}
